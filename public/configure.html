@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ShowBoxFeb — Configurator</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --border: #253147;
+      --text: #e6edf7;
+      --muted: #8fa1bd;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top, #152238, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 32px 16px;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0 0 6px; font-size: 26px; }
+    p.sub { margin: 0 0 20px; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    input, select {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0c121c;
+      color: var(--text);
+      font-size: 14px;
+    }
+    .styles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 8px; }
+    .style-btn {
+      text-align: left;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #0c121c;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .style-btn.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+    button.primary {
+      background: var(--accent);
+      color: #061018;
+      border: 0;
+      padding: 12px 18px;
+      border-radius: 10px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #1b2638;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    pre {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      overflow: auto;
+      font-size: 13px;
+      line-height: 1.45;
+      margin: 10px 0 0;
+    }
+    .status { color: var(--accent-2); font-size: 13px; min-height: 18px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>ShowBoxFeb</h1>
+      <p class="sub">Direct ShowBox + FebBox HLS configurator with multiple stream formatter presets.</p>
+
+      <div class="grid">
+        <div>
+          <label for="addonName">Addon Name</label>
+          <input id="addonName" value="ShowBoxFeb" />
+        </div>
+        <div>
+          <label for="uiToken">FebBox UI Token (Cookie)</label>
+          <input id="uiToken" type="password" placeholder="ui=... or JWT token" />
+        </div>
+      </div>
+
+      <div style="margin-top:16px">
+        <label>Formatter Style</label>
+        <div class="styles" id="formatterGroup">
+          <button type="button" class="style-btn active" data-fmt="compact"><strong>Compact</strong><br><small>1080p • HLS</small></button>
+          <button type="button" class="style-btn" data-fmt="detailed"><strong>Detailed</strong><br><small>Engine + Size</small></button>
+          <button type="button" class="style-btn" data-fmt="badge"><strong>Badge</strong><br><small>[1080p] FebBox</small></button>
+          <button type="button" class="style-btn" data-fmt="minimal"><strong>Minimal</strong><br><small>1080p only</small></button>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="primary" id="generateBtn">Generate Config</button>
+        <button type="button" class="secondary" id="copyUrlBtn">Copy Addon URL</button>
+        <button type="button" class="secondary" id="copyJsonBtn">Copy Config JSON</button>
+      </div>
+      <div class="status" id="status"></div>
+    </div>
+
+    <div class="card">
+      <label>Manifest URL</label>
+      <pre id="manifestUrl"></pre>
+      <label style="margin-top:14px">Stream Preview</label>
+      <pre id="preview"></pre>
+    </div>
+  </div>
+
+  <script>
+    let selectedFormatter = "compact";
+
+    const samples = {
+      compact:   { name: "ShowBoxFeb\n1080p",    title: "Dune: Part Two (2024)\n1080p • 2.4 GB" },
+      detailed:  { name: "⚡ ShowBoxFeb",         title: "Dune: Part Two (2024)\nQuality: 1080p | Size: 2.4 GB | Engine: febbox-v4" },
+      badge:     { name: "[1080p] FebBox",        title: "Dune: Part Two (2024) — 2.4 GB" },
+      minimal:   { name: "1080p",                 title: "Dune: Part Two" }
+    };
+
+    document.querySelectorAll(".style-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".style-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        selectedFormatter = btn.dataset.fmt;
+        renderPreview();
+      });
+    });
+
+    function getConfigObject() {
+      return {
+        addonName: document.getElementById("addonName").value.trim() || "ShowBoxFeb",
+        uiToken: document.getElementById("uiToken").value.trim(),
+        formatter: selectedFormatter
+      };
+    }
+
+    function buildAddonUrl() {
+      const encoded = encodeURIComponent(btoa(JSON.stringify(getConfigObject())));
+      return `${window.location.origin}/${encoded}/manifest.json`;
+    }
+
+    function renderPreview() {
+      document.getElementById("manifestUrl").textContent = buildAddonUrl();
+      document.getElementById("preview").textContent = JSON.stringify({ streams: [samples[selectedFormatter]] }, null, 2);
+    }
+
+    async function copyText(text, msg) {
+      await navigator.clipboard.writeText(text);
+      document.getElementById("status").textContent = msg;
+    }
+
+    document.getElementById("generateBtn").addEventListener("click", () => {
+      renderPreview();
+      document.getElementById("status").textContent = "Config updated.";
+    });
+    document.getElementById("copyUrlBtn").addEventListener("click", () => copyText(buildAddonUrl(), "Copied addon manifest URL."));
+    document.getElementById("copyJsonBtn").addEventListener("click", () => copyText(JSON.stringify(getConfigObject(), null, 2), "Copied config JSON."));
+
+    renderPreview();
+  </script>
+</body>
+</html>
