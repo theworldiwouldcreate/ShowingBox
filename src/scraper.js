@@ -10,6 +10,8 @@ const APP_ID = "com.tdo.showbox";
 const DES_KEY = "123d6cedf626dy54233aa1w6";
 const IV_KEY = "wEiphTn!";
 
+const UPSTREAM_TIMEOUT_MS = 5000;
+
 const QUALITY_RANK = {
   "Original": 6,
   "4K": 5,
@@ -22,7 +24,7 @@ const QUALITY_RANK = {
   "Unknown": -2
 };
 
-function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+function fetchWithTimeout(url, options = {}, timeoutMs = UPSTREAM_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
@@ -30,7 +32,10 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
 
 function normalizeUiToken(rawToken) {
   if (!rawToken) return "";
-  const trimmed = String(rawToken).trim();
+  let trimmed = String(rawToken).trim();
+  if (trimmed.toLowerCase().startsWith("ui=")) {
+    trimmed = trimmed.slice(3).trim();
+  }
   if (!trimmed.startsWith("eyJ")) return trimmed;
 
   try {
@@ -106,28 +111,29 @@ function parseQualityFromHlsUrl(url) {
 }
 
 async function resolveMediaMeta(id, mediaType) {
-  const isImdb = String(id).startsWith("tt");
+  const raw = String(id).replace(/^tmdb:/i, "");
+  const isImdb = raw.startsWith("tt");
   const endpoint = mediaType === "tv" ? "tv" : "movie";
   const url = isImdb
-    ? `${TMDB_BASE_URL}/find/${id}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
-    : `${TMDB_BASE_URL}/${endpoint}/${id}?api_key=${TMDB_API_KEY}`;
+    ? `${TMDB_BASE_URL}/find/${raw}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
+    : `${TMDB_BASE_URL}/${endpoint}/${raw}?api_key=${TMDB_API_KEY}`;
 
   try {
     const res = await fetchWithTimeout(url, {}, 4500);
-    if (!res.ok) return { title: String(id), year: null };
+    if (!res.ok) return { title: raw, year: null };
     const data = await res.json();
 
     if (isImdb) {
       const item = mediaType === "tv" ? data.tv_results?.[0] : data.movie_results?.[0];
-      if (!item) return { title: String(id), year: null };
+      if (!item) return { title: raw, year: null };
       const date = item.first_air_date || item.release_date || "";
-      return { title: item.name || item.title || String(id), year: date ? Number(date.slice(0, 4)) : null };
+      return { title: item.name || item.title || raw, year: date ? Number(date.slice(0, 4)) : null };
     }
 
     const date = data.first_air_date || data.release_date || "";
-    return { title: data.name || data.title || String(id), year: date ? Number(date.slice(0, 4)) : null };
+    return { title: data.name || data.title || raw, year: date ? Number(date.slice(0, 4)) : null };
   } catch (_) {
-    return { title: String(id), year: null };
+    return { title: raw, year: null };
   }
 }
 
@@ -140,34 +146,48 @@ async function searchShowBoxDirect(title, year, mediaType) {
 
   const res = await fetchWithTimeout(MBP_API_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36"
+    },
     body: JSON.stringify(signed)
-  }, 5000);
+  }, UPSTREAM_TIMEOUT_MS);
 
-  if (!res.ok) return null;
-  const json = await res.json();
+  if (!res.ok) return { ids: [], reason: `mbp_http_${res.status}` };
+  const json = await res.json().catch(() => null);
   const list = json?.data?.list || json?.data || [];
-  if (!Array.isArray(list) || list.length === 0) return null;
+  if (!Array.isArray(list) || list.length === 0) return { ids: [], reason: "mbp_empty_list" };
 
   const targetYear = year ? String(year) : "";
-  const match =
-    list.find((item) => targetYear && String(item.year || "").includes(targetYear)) || list[0];
-  return match?.id || match?.mid || null;
+  const sorted = [...list].sort((a, b) => {
+    const aMatch = targetYear && String(a.year || "").includes(targetYear) ? 1 : 0;
+    const bMatch = targetYear && String(b.year || "").includes(targetYear) ? 1 : 0;
+    return bMatch - aMatch;
+  });
+
+  // Take top 2 candidate IDs so we can check them in parallel without stalling
+  const ids = sorted
+    .map((item) => item?.id || item?.mid)
+    .filter(Boolean)
+    .slice(0, 2);
+
+  return { ids, reason: ids.length ? "ok" : "mbp_no_id" };
 }
 
 async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
-  const cookieHeader = uiCookie.startsWith("ui=") ? uiCookie : `ui=${uiCookie}`;
-  const url = `https://www.febbox.com/file/player?fid=${encodeURIComponent(fid)}&share_key=${encodeURIComponent(shareKey)}&action=febbox_video_quality_list_v4`;
+  const headers = {
+    "Cookie": `ui=${uiCookie}`,
+    "Referer": "https://www.febbox.com/",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*"
+  };
 
-  const res = await fetchWithTimeout(url, {
-    headers: {
-      "Cookie": cookieHeader,
-      "Referer": "https://www.febbox.com/",
-      "Accept": "application/json, text/plain, */*"
-    }
-  }, 5500);
-
+  // Single-shot HLS extraction via /file/player (febbox_video_quality_list_v4)
+  // No HEAD requests, no size probing, no redirects.
+  const v4Url = `https://www.febbox.com/file/player?fid=${encodeURIComponent(fid)}&share_key=${encodeURIComponent(shareKey)}&action=febbox_video_quality_list_v4`;
+  const res = await fetchWithTimeout(v4Url, { headers }, UPSTREAM_TIMEOUT_MS);
   if (!res.ok) return [];
+
   const data = await res.json().catch(() => null);
   const streams = [];
 
@@ -175,9 +195,8 @@ async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
     for (const q of data.data.quality_list) {
       const streamUrl = q.url || q.hls_url || q.m3u8;
       if (!streamUrl) continue;
-      const quality = getQualityFromName(q.quality || q.label) !== "Unknown"
-        ? getQualityFromName(q.quality || q.label)
-        : parseQualityFromHlsUrl(streamUrl);
+      const fromUrl = parseQualityFromHlsUrl(streamUrl);
+      const quality = fromUrl !== "Unknown" ? fromUrl : getQualityFromName(q.quality || q.label);
       streams.push({
         name: "ShowBoxFeb HLS",
         quality,
@@ -188,15 +207,15 @@ async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
     }
   }
 
+  // Fallback HTML parse if the response came back as HTML instead of JSON array
   if (streams.length === 0 && typeof data?.html === "string") {
     const $ = cheerio.load(data.html);
     $("div.file_quality").each((_, el) => {
       const streamUrl = $(el).attr("data-url");
       if (!streamUrl) return;
+      const fromUrl = parseQualityFromHlsUrl(streamUrl);
       const label = $(el).attr("data-quality");
-      const quality = getQualityFromName(label) !== "Unknown"
-        ? getQualityFromName(label)
-        : parseQualityFromHlsUrl(streamUrl);
+      const quality = fromUrl !== "Unknown" ? fromUrl : getQualityFromName(label);
       streams.push({
         name: "ShowBoxFeb HLS",
         quality,
@@ -210,17 +229,19 @@ async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
   return streams;
 }
 
-async function extractFebBoxHlsStreams(showboxId, mediaType, seasonNum, episodeNum, uiCookie) {
+async function resolveFebBoxTargets(showboxId, mediaType, seasonNum, episodeNum) {
   const boxType = mediaType === "tv" ? 2 : 1;
   const sharePageUrl = `https://www.febbox.com/mbp/to_share_page?box_type=${boxType}&mid=${encodeURIComponent(showboxId)}&json=1`;
 
-  const shareRes = await fetchWithTimeout(sharePageUrl, {}, 4500).then((r) => r.json()).catch(() => null);
+  const shareRes = await fetchWithTimeout(sharePageUrl, {}, UPSTREAM_TIMEOUT_MS)
+    .then((r) => r.json())
+    .catch(() => null);
   const shareLink = shareRes?.data?.share_link || shareRes?.data?.shareLink;
-  if (!shareLink) return [];
+  if (!shareLink) return { targets: [], reason: "no_share_link" };
 
   const shareKey = shareLink.split("/").pop();
   const rootUrl = `https://www.febbox.com/file/file_share_list?share_key=${encodeURIComponent(shareKey)}`;
-  const rootRes = await fetchWithTimeout(rootUrl, { headers: { "Accept-Language": "en" } }, 4500)
+  const rootRes = await fetchWithTimeout(rootUrl, { headers: { "Accept-Language": "en" } }, UPSTREAM_TIMEOUT_MS)
     .then((r) => r.json())
     .catch(() => null);
 
@@ -230,13 +251,15 @@ async function extractFebBoxHlsStreams(showboxId, mediaType, seasonNum, episodeN
   if (mediaType === "movie") {
     targetFiles = rootFiles;
   } else {
-    const seasonFolder = rootFiles.find(
-      (f) => f.file_name && f.file_name.toLowerCase() === `season ${seasonNum}`
-    );
-    if (!seasonFolder) return [];
+    const targetSeason = `season ${Number(seasonNum)}`;
+    const seasonFolder = rootFiles.find((f) => {
+      const name = (f.file_name || "").toLowerCase().trim();
+      return name === targetSeason || name === `season ${String(seasonNum).padStart(2, "0")}`;
+    });
+    if (!seasonFolder) return { targets: [], reason: "no_season_folder" };
 
     const seasonUrl = `https://www.febbox.com/file/file_share_list?share_key=${encodeURIComponent(shareKey)}&parent_id=${encodeURIComponent(seasonFolder.fid)}&page=1`;
-    const seasonRes = await fetchWithTimeout(seasonUrl, { headers: { "Accept-Language": "en" } }, 4500)
+    const seasonRes = await fetchWithTimeout(seasonUrl, { headers: { "Accept-Language": "en" } }, UPSTREAM_TIMEOUT_MS)
       .then((r) => r.json())
       .catch(() => null);
 
@@ -244,17 +267,18 @@ async function extractFebBoxHlsStreams(showboxId, mediaType, seasonNum, episodeN
     const ePad = String(episodeNum).padStart(2, "0");
     targetFiles = (seasonRes?.data?.file_list || []).filter((f) => {
       const n = (f.file_name || "").toLowerCase();
-      return n.includes(`s${sPad}e${ePad}`) || n.includes(`s${seasonNum}e${episodeNum}`);
+      return (
+        n.includes(`s${sPad}e${ePad}`) ||
+        n.includes(`s${seasonNum}e${episodeNum}`) ||
+        new RegExp(`\\b${Number(episodeNum)}\\b`).test(n)
+      );
     });
   }
 
-  const settled = await Promise.allSettled(
-    targetFiles.map((file) => fetchFebboxQualityListV4(shareKey, file.fid, uiCookie))
-  );
-
-  return settled
-    .filter((r) => r.status === "fulfilled")
-    .flatMap((r) => r.value);
+  return {
+    targets: targetFiles.map((file) => ({ shareKey, fid: file.fid })),
+    reason: targetFiles.length ? "ok" : "no_episode_file"
+  };
 }
 
 function formatStreams(rawStreams, mediaMeta, mediaType, seasonNum, episodeNum, formatter = "compact") {
@@ -293,39 +317,92 @@ function formatStreams(rawStreams, mediaMeta, mediaType, seasonNum, episodeNum, 
 async function getStreams({ id, mediaType = "movie", seasonNum = null, episodeNum = null, settings = {} }) {
   const t0 = Date.now();
   const uiCookie = normalizeUiToken(settings.uiToken || "");
-  if (!uiCookie) return { streams: [], timings: { totalMs: Date.now() - t0 } };
+  if (!uiCookie) {
+    return { streams: [], reason: "missing_ui_token", timings: { totalMs: Date.now() - t0 } };
+  }
 
-  const tMetaStart = Date.now();
-  const mediaMeta = await resolveMediaMeta(id, mediaType);
-  const tMetaMs = Date.now() - tMetaStart;
+  const isBareImdb = String(id).startsWith("tt");
+  let mediaMeta = { title: String(id).replace(/^tmdb:/i, ""), year: null };
+  let searchRes = { ids: [], reason: "not_run" };
 
+  // (a) ShowBox ID lookup — parallelize TMDb + ShowBox search when we already have a non-tt title/ID
   const tSearchStart = Date.now();
-  const showboxId = await searchShowBoxDirect(mediaMeta.title, mediaMeta.year, mediaType);
-  const tSearchMs = Date.now() - tSearchStart;
+  if (isBareImdb) {
+    mediaMeta = await resolveMediaMeta(id, mediaType);
+    searchRes = await searchShowBoxDirect(mediaMeta.title, mediaMeta.year, mediaType);
+  } else {
+    const [metaResult, directSearch] = await Promise.allSettled([
+      resolveMediaMeta(id, mediaType),
+      searchShowBoxDirect(mediaMeta.title, null, mediaType)
+    ]);
+    if (metaResult.status === "fulfilled") mediaMeta = metaResult.value;
+    if (directSearch.status === "fulfilled" && directSearch.value.ids.length > 0) {
+      searchRes = directSearch.value;
+    } else {
+      searchRes = await searchShowBoxDirect(mediaMeta.title, mediaMeta.year, mediaType);
+    }
+  }
+  const searchMs = Date.now() - tSearchStart;
 
-  if (!showboxId) {
+  if (!searchRes.ids.length) {
+    console.log(`[ShowBoxFeb] id=${id} stage=search_failed reason=${searchRes.reason} searchMs=${searchMs}`);
     return {
       streams: [],
-      timings: { metaMs: tMetaMs, searchMs: tSearchMs, totalMs: Date.now() - t0 }
+      reason: searchRes.reason,
+      timings: { searchMs, febboxListMs: 0, febboxHlsMs: 0, totalMs: Date.now() - t0 }
     };
   }
 
-  const tFebStart = Date.now();
-  const rawStreams = await extractFebBoxHlsStreams(showboxId, mediaType, seasonNum, episodeNum, uiCookie);
-  const tFebMs = Date.now() - tFebStart;
+  // (b) FebBox file/episode list — check candidate ShowBox IDs in parallel
+  const tListStart = Date.now();
+  const listResults = await Promise.allSettled(
+    searchRes.ids.map((sbId) => resolveFebBoxTargets(sbId, mediaType, seasonNum, episodeNum))
+  );
+  const febboxListMs = Date.now() - tListStart;
+
+  const allTargets = listResults
+    .filter((r) => r.status === "fulfilled")
+    .flatMap((r) => r.value.targets);
+
+  if (!allTargets.length) {
+    const firstReason = listResults.find((r) => r.status === "fulfilled")?.value?.reason || "no_targets";
+    console.log(`[ShowBoxFeb] id=${id} stage=list_failed reason=${firstReason} searchMs=${searchMs} listMs=${febboxListMs}`);
+    return {
+      streams: [],
+      reason: firstReason,
+      timings: { searchMs, febboxListMs, febboxHlsMs: 0, totalMs: Date.now() - t0 }
+    };
+  }
+
+  // (c) /file/player HLS extraction — parallel across matched files
+  const tHlsStart = Date.now();
+  const hlsResults = await Promise.allSettled(
+    allTargets.map((t) => fetchFebboxQualityListV4(t.shareKey, t.fid, uiCookie))
+  );
+  const febboxHlsMs = Date.now() - tHlsStart;
+
+  const rawStreams = hlsResults
+    .filter((r) => r.status === "fulfilled")
+    .flatMap((r) => r.value);
 
   rawStreams.sort((a, b) => (QUALITY_RANK[b.quality] ?? -2) - (QUALITY_RANK[a.quality] ?? -2));
+
+  const totalMs = Date.now() - t0;
+  console.log(
+    `[ShowBoxFeb] id=${id} streams=${rawStreams.length} searchMs=${searchMs} listMs=${febboxListMs} hlsMs=${febboxHlsMs} totalMs=${totalMs}`
+  );
 
   const formatter = settings.formatter || "compact";
   const streams = formatStreams(rawStreams, mediaMeta, mediaType, seasonNum, episodeNum, formatter);
 
   return {
     streams,
+    reason: rawStreams.length ? "ok" : "febbox_empty_qualities",
     timings: {
-      metaMs: tMetaMs,
-      searchMs: tSearchMs,
-      febboxHlsMs: tFebMs,
-      totalMs: Date.now() - t0
+      searchMs,
+      febboxListMs,
+      febboxHlsMs,
+      totalMs
     }
   };
 }
