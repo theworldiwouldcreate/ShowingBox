@@ -1,0 +1,16 @@
+{
+  "name": "showboxfeb",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "cheerio-without-node-native": "^0.3.1",
+    "crypto-js": "^4.2.0"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}
