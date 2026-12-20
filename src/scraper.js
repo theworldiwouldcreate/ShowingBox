@@ -1,4 +1,4 @@
-const cheerio = require("cheerio-without-node-native");
+const cheerio = require("cheerio");
 const CryptoJS = require("crypto-js");
 
 const TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -47,9 +47,7 @@ function normalizeUiToken(rawToken) {
       const payload = JSON.parse(plain);
       if (payload && payload.uid) return String(payload.uid);
     }
-  } catch (_) {
-    // Fall back to raw token if not an encrypted envelope.
-  }
+  } catch (_) {}
   return trimmed;
 }
 
@@ -181,7 +179,7 @@ async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
         ? getQualityFromName(q.quality || q.label)
         : parseQualityFromHlsUrl(streamUrl);
       streams.push({
-        name: `ShowBoxFeb HLS`,
+        name: "ShowBoxFeb HLS",
         quality,
         size: q.size || "HLS",
         url: streamUrl,
@@ -200,7 +198,7 @@ async function fetchFebboxQualityListV4(shareKey, fid, uiCookie) {
         ? getQualityFromName(label)
         : parseQualityFromHlsUrl(streamUrl);
       streams.push({
-        name: `ShowBoxFeb HLS`,
+        name: "ShowBoxFeb HLS",
         quality,
         size: $(el).find(".size").text().trim() || "HLS",
         url: streamUrl,
@@ -273,7 +271,7 @@ function formatStreams(rawStreams, mediaMeta, mediaType, seasonNum, episodeNum, 
     let name = `ShowBoxFeb\n${q}`;
 
     if (formatter === "detailed") {
-      name = `⚡ ShowBoxFeb`;
+      name = "⚡ ShowBoxFeb";
       title = `${baseTitle}\nQuality: ${q} | Size: ${size} | Engine: ${s.source}`;
     } else if (formatter === "minimal") {
       name = q;
